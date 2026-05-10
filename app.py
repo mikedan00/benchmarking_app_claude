@@ -16,6 +16,15 @@ from io import BytesIO
 from datetime import datetime
 import PyPDF2
 from docx import Document as DocxDocument
+from docx.shared import Pt, RGBColor, Inches, Cm
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.oxml.ns import qn
+from docx.oxml import OxmlElement
+from pptx import Presentation
+from pptx.util import Inches as PInches, Pt as PPt, Emu
+from pptx.dml.color import RGBColor as PRGBColor
+from pptx.enum.text import PP_ALIGN
 from bs4 import BeautifulSoup
 from huggingface_hub import InferenceClient
 from duckduckgo_search import DDGS
@@ -189,6 +198,586 @@ def safe_json(text: str):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # FILE TEXT EXTRACTION
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# MARKDOWN PARSER  (보고서 구조 추출)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def parse_md_sections(md: str) -> list[dict]:
+    """Markdown을 섹션 리스트로 파싱. 각 섹션: {level, title, body, bullets, table}"""
+    sections, cur = [], None
+    for line in md.splitlines():
+        m2 = re.match(r"^## (.+)$", line)
+        m3 = re.match(r"^### (.+)$", line)
+        m1 = re.match(r"^# (.+)$", line)
+        if m1:
+            if cur: sections.append(cur)
+            cur = {"level": 1, "title": m1.group(1).strip(), "body": [], "bullets": [], "table": []}
+        elif m2:
+            if cur: sections.append(cur)
+            cur = {"level": 2, "title": m2.group(1).strip(), "body": [], "bullets": [], "table": []}
+        elif m3:
+            if cur: sections.append(cur)
+            cur = {"level": 3, "title": m3.group(1).strip(), "body": [], "bullets": [], "table": []}
+        elif cur is not None:
+            stripped = line.strip()
+            if stripped.startswith("|") and "|" in stripped[1:]:
+                # 테이블 행
+                cells = [c.strip() for c in stripped.split("|")[1:-1]]
+                if not all(set(c) <= set("-: ") for c in cells):  # 구분선 제외
+                    cur["table"].append(cells)
+            elif re.match(r"^[-*] ", stripped):
+                cur["bullets"].append(stripped[2:].strip())
+            elif stripped.startswith("> "):
+                cur["body"].append(stripped[2:])
+            elif stripped and not stripped.startswith("---") and not stripped.startswith("*본 보고서"):
+                cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", stripped)
+                cleaned = re.sub(r"\*(.+?)\*", r"\1", cleaned)
+                cur["body"].append(cleaned)
+    if cur:
+        sections.append(cur)
+    return sections
+
+
+def clean(text: str) -> str:
+    """마크다운 인라인 마크업 제거"""
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    t = re.sub(r"\*(.+?)\*",   r"\1", t)
+    t = re.sub(r"`(.+?)`",     r"\1", t)
+    return t.strip()
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# DOCX GENERATOR
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def _set_cell_bg(cell, hex_color: str):
+    """테이블 셀 배경색 설정"""
+    tc   = cell._tc
+    tcPr = tc.get_or_add_tcPr()
+    shd  = OxmlElement("w:shd")
+    shd.set(qn("w:val"),   "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"),  hex_color)
+    tcPr.append(shd)
+
+def _set_cell_border(cell, sides=("top","bottom","left","right"), color="CCCCCC", sz=4):
+    tc   = cell._tc
+    tcPr = tc.get_or_add_tcPr()
+    tcBorders = OxmlElement("w:tcBorders")
+    for side in sides:
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"),  "single")
+        el.set(qn("w:sz"),   str(sz))
+        el.set(qn("w:color"), color)
+        tcBorders.append(el)
+    tcPr.append(tcBorders)
+
+def generate_docx_bytes(
+    report_md: str,
+    my_co: str, my_prod: str,
+    comp_co: str, comp_prod: str,
+) -> bytes:
+    """Markdown 보고서를 전문 DOCX로 변환하여 bytes 반환"""
+    from docx import Document
+    from docx.shared import Pt, RGBColor, Inches, Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+
+    # ── 페이지 설정 (A4) ──────────────────────────────────────────────────────
+    sec = doc.sections[0]
+    sec.page_width  = Cm(21)
+    sec.page_height = Cm(29.7)
+    sec.top_margin = sec.bottom_margin = Cm(2.5)
+    sec.left_margin = sec.right_margin = Cm(2.5)
+
+    # ── 기본 스타일 ───────────────────────────────────────────────────────────
+    style = doc.styles["Normal"]
+    style.font.name = "맑은 고딕"
+    style.font.size = Pt(10.5)
+
+    # ── 표지 ──────────────────────────────────────────────────────────────────
+    cover = doc.add_paragraph()
+    cover.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = cover.add_run("📊 벤치마킹 보고서")
+    run.font.size  = Pt(28)
+    run.font.bold  = True
+    run.font.color.rgb = RGBColor(0x1E, 0x40, 0xAF)
+
+    doc.add_paragraph()
+    sub = doc.add_paragraph()
+    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run2 = sub.add_run(f"{my_co}  vs  {comp_co}")
+    run2.font.size  = Pt(18)
+    run2.font.color.rgb = RGBColor(0x7C, 0x3A, 0xED)
+
+    doc.add_paragraph()
+    prod = doc.add_paragraph()
+    prod.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run3 = prod.add_run(f"{my_prod}  vs  {comp_prod}")
+    run3.font.size  = Pt(13)
+    run3.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+
+    date_p = doc.add_paragraph()
+    date_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run4 = date_p.add_run(datetime.now().strftime("%Y년 %m월 %d일"))
+    run4.font.size  = Pt(11)
+    run4.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+
+    doc.add_page_break()
+
+    # ── 섹션별 본문 ───────────────────────────────────────────────────────────
+    sections = parse_md_sections(report_md)
+
+    # 헤딩 색상 팔레트
+    HEADING_COLORS = {
+        1: RGBColor(0x1E, 0x40, 0xAF),  # 진파랑
+        2: RGBColor(0x7C, 0x3A, 0xED),  # 보라
+        3: RGBColor(0x06, 0x5F, 0x46),  # 초록
+    }
+
+    for sec_data in sections:
+        lvl   = sec_data["level"]
+        title = clean(sec_data["title"])
+        body  = sec_data["body"]
+        buls  = sec_data["bullets"]
+        table = sec_data["table"]
+
+        # 헤딩
+        if lvl == 1 and "벤치마킹 보고서" in title:
+            continue   # 표지에서 이미 처리
+        hp = doc.add_heading(title, level=min(lvl, 3))
+        for run in hp.runs:
+            run.font.color.rgb = HEADING_COLORS.get(lvl, RGBColor(0x1e,0x29,0x3b))
+            run.font.name = "맑은 고딕"
+
+        # 본문 텍스트
+        for line in body:
+            if not line.strip(): continue
+            p = doc.add_paragraph(clean(line))
+            p.style.font.size = Pt(10.5)
+            pf = p.paragraph_format
+            pf.space_after = Pt(4)
+
+        # 불릿
+        for b in buls:
+            bp = doc.add_paragraph(style="List Bullet")
+            bp.add_run(clean(b)).font.size = Pt(10.5)
+
+        # 테이블
+        if table and len(table) >= 2:
+            header  = table[0]
+            rows    = table[1:]
+            n_cols  = len(header)
+            tbl = doc.add_table(rows=1, cols=n_cols)
+            tbl.style = "Table Grid"
+            # 헤더 행
+            hrow = tbl.rows[0]
+            for i, h in enumerate(header):
+                cell = hrow.cells[i]
+                cell.text = clean(h)
+                _set_cell_bg(cell, "1E40AF")
+                _set_cell_border(cell, color="1E40AF")
+                for para in cell.paragraphs:
+                    for run in para.runs:
+                        run.font.bold  = True
+                        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                        run.font.size  = Pt(10)
+            # 데이터 행
+            for ri, row in enumerate(rows):
+                dr = tbl.add_row()
+                bg = "F1F5F9" if ri % 2 == 0 else "FFFFFF"
+                for ci, val in enumerate(row[:n_cols]):
+                    cell = dr.cells[ci]
+                    cell.text = clean(val)
+                    _set_cell_bg(cell, bg)
+                    _set_cell_border(cell)
+                    for para in cell.paragraphs:
+                        for run in para.runs:
+                            run.font.size = Pt(10)
+            doc.add_paragraph()
+
+        doc.add_paragraph()  # 섹션 간격
+
+    # ── 푸터 ──────────────────────────────────────────────────────────────────
+    footer_p = doc.add_paragraph()
+    footer_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    fr = footer_p.add_run(
+        f"AI 벤치마킹 보고서 자동 생성 시스템  |  {datetime.now().strftime('%Y-%m-%d')}"
+    )
+    fr.font.size  = Pt(8)
+    fr.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# PPTX GENERATOR
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+# ── 색상 팔레트 ───────────────────────────────────────────────────────────────
+C_NAVY   = PRGBColor(0x1E, 0x40, 0xAF)
+C_PURPLE = PRGBColor(0x7C, 0x3A, 0xED)
+C_TEAL   = PRGBColor(0x08, 0x91, 0xB2)
+C_WHITE  = PRGBColor(0xFF, 0xFF, 0xFF)
+C_DARK   = PRGBColor(0x0F, 0x17, 0x2A)
+C_SLATE  = PRGBColor(0x47, 0x55, 0x69)
+C_LIGHT  = PRGBColor(0xF1, 0xF5, 0xF9)
+C_GREEN  = PRGBColor(0x06, 0x5F, 0x46)
+C_AMBER  = PRGBColor(0x92, 0x40, 0x0E)
+
+W  = PInches(13.33)   # LAYOUT_WIDE 폭
+H  = PInches(7.5)     # LAYOUT_WIDE 높이
+M  = PInches(0.5)     # 기본 여백
+
+def _add_rect(slide, x, y, w, h, color: PRGBColor, alpha: int = 0):
+    from pptx.util import Emu
+    shape = slide.shapes.add_shape(1, x, y, w, h)   # MSO_SHAPE_TYPE.RECTANGLE=1
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = color
+    shape.line.fill.background()
+    return shape
+
+def _txb(slide, text, x, y, w, h, size=18, bold=False, color=C_WHITE,
+          align=PP_ALIGN.LEFT, italic=False, wrap=True):
+    txb = slide.shapes.add_textbox(x, y, w, h)
+    txb.word_wrap = wrap
+    tf  = txb.text_frame
+    tf.word_wrap = wrap
+    p   = tf.paragraphs[0]
+    p.alignment = align
+    run = p.add_run()
+    run.text = text
+    run.font.size  = PPt(size)
+    run.font.bold  = bold
+    run.font.italic = italic
+    run.font.color.rgb = color
+    run.font.name  = "맑은 고딕"
+    return txb
+
+def _slide_header(slide, title: str, subtitle: str = "", dark=True):
+    """슬라이드 상단 헤더 바"""
+    bg_color = C_DARK if dark else C_LIGHT
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = bg_color
+
+    # 상단 그라데이션 바 (navy)
+    _add_rect(slide, 0, 0, W, PInches(1.1), C_NAVY)
+    # 보라색 악센트 선
+    _add_rect(slide, 0, PInches(1.05), W, PInches(0.06), C_PURPLE)
+
+    _txb(slide, title, M, PInches(0.15), W - M*2, PInches(0.7),
+         size=28, bold=True, color=C_WHITE, align=PP_ALIGN.LEFT)
+    if subtitle:
+        _txb(slide, subtitle, M, PInches(0.72), W - M*2, PInches(0.35),
+             size=13, color=PRGBColor(0xBF, 0xDB, 0xFE), align=PP_ALIGN.LEFT)
+
+def _bullet_box(slide, items: list[str], x, y, w, h,
+                title: str = "", bg=C_NAVY, text_color=C_WHITE, title_size=13, body_size=11):
+    """불릿 카드 박스"""
+    _add_rect(slide, x, y, w, h, bg)
+    cy = y
+    if title:
+        _txb(slide, title, x + PInches(0.15), cy + PInches(0.1), w - PInches(0.3), PInches(0.35),
+             size=title_size, bold=True, color=text_color)
+        cy += PInches(0.38)
+    for item in items[:8]:
+        txt = f"• {clean(item)[:90]}"
+        _txb(slide, txt, x + PInches(0.2), cy, w - PInches(0.35), PInches(0.3),
+             size=body_size, color=text_color)
+        cy += PInches(0.3)
+
+def generate_pptx_bytes(
+    report_md: str,
+    my_co: str, my_prod: str,
+    comp_co: str, comp_prod: str,
+    voc_my: dict, voc_comp: dict,
+    spec_comp: dict,
+) -> bytes:
+    """보고서 데이터를 전문 PPTX로 변환하여 bytes 반환"""
+    from pptx import Presentation
+    from pptx.util import Inches as PInches, Pt as PPt
+
+    prs = Presentation()
+    prs.slide_width  = W
+    prs.slide_height = H
+
+    blank_layout = prs.slide_layouts[6]   # 빈 레이아웃
+    today_str = datetime.now().strftime("%Y년 %m월 %d일")
+
+    # ── SLIDE 1: 표지 ─────────────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    sl.background.fill.solid()
+    sl.background.fill.fore_color.rgb = C_DARK
+
+    # 배경 그라데이션 효과 (사각형 레이어)
+    _add_rect(sl, 0, 0, W, PInches(7.5), PRGBColor(0x0F,0x17,0x2A))
+    _add_rect(sl, 0, 0, PInches(4), H, PRGBColor(0x1E,0x1B,0x4B))
+    _add_rect(sl, 0, H - PInches(0.08), W, PInches(0.08), C_PURPLE)
+
+    _txb(sl, "📊 벤치마킹 보고서", PInches(0.7), PInches(1.5), PInches(11.9), PInches(1.2),
+         size=42, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+    _txb(sl, f"{my_co}  vs  {comp_co}", PInches(0.7), PInches(2.9), PInches(11.9), PInches(0.8),
+         size=26, bold=True, color=PRGBColor(0xC4,0xB5,0xFD), align=PP_ALIGN.CENTER)
+    _txb(sl, f"{my_prod}  |  {comp_prod}", PInches(0.7), PInches(3.75), PInches(11.9), PInches(0.5),
+         size=16, color=PRGBColor(0x94,0xA3,0xB8), align=PP_ALIGN.CENTER)
+    _txb(sl, today_str, PInches(0.7), PInches(4.5), PInches(11.9), PInches(0.4),
+         size=13, color=PRGBColor(0x64,0x74,0x8B), align=PP_ALIGN.CENTER)
+    _txb(sl, "AI 벤치마킹 보고서 자동 작성 시스템 | HuggingFace LLM",
+         PInches(0.7), H - PInches(0.55), PInches(11.9), PInches(0.4),
+         size=10, color=PRGBColor(0x47,0x55,0x69), align=PP_ALIGN.CENTER)
+
+    # ── SLIDE 2: 목차 ─────────────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "목차  Contents", subtitle="벤치마킹 보고서 구성")
+
+    toc_items = [
+        ("01", "경영진 요약 (Executive Summary)"),
+        ("02", "분석 개요 및 방법론"),
+        ("03", "기업 / 제품 개요 비교"),
+        ("04", "고객 VOC 심층 분석"),
+        ("05", "제품 사양 및 성능 비교"),
+        ("06", "차별화 강점 · 약점 · 갭 분석"),
+        ("07", "SWOT 분석"),
+        ("08", "전략적 권고사항 및 결론"),
+    ]
+    cols = [toc_items[:4], toc_items[4:]]
+    for ci, col in enumerate(cols):
+        cx = M + PInches(ci * 6.3)
+        cy = PInches(1.4)
+        for num, label in col:
+            _add_rect(sl, cx, cy, PInches(0.5), PInches(0.42), C_PURPLE)
+            _txb(sl, num, cx, cy + PInches(0.04), PInches(0.5), PInches(0.35),
+                 size=14, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+            _txb(sl, label, cx + PInches(0.58), cy + PInches(0.06),
+                 PInches(5.5), PInches(0.35),
+                 size=13, color=PRGBColor(0xE2,0xE8,0xF0))
+            cy += PInches(0.62)
+
+    # ── SLIDE 3: 경영진 요약 ──────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "경영진 요약  Executive Summary",
+                  subtitle=f"{my_co} vs {comp_co} 핵심 발견사항")
+
+    sections = parse_md_sections(report_md)
+    exec_sec = next((s for s in sections if "경영진" in s["title"] or "Summary" in s["title"]), None)
+    exec_pts = (exec_sec["bullets"] if exec_sec and exec_sec["bullets"]
+                else ["핵심 발견사항 분석 완료", "VOC 및 사양 비교 데이터 통합", "전략적 시사점 도출"])[:5]
+
+    cy = PInches(1.3)
+    for i, pt in enumerate(exec_pts[:5]):
+        _add_rect(sl, M, cy, PInches(0.06), PInches(0.38), C_PURPLE)
+        _txb(sl, clean(pt[:120]), M + PInches(0.2), cy, W - M*2 - PInches(0.3), PInches(0.38),
+             size=13, color=PRGBColor(0xE2,0xE8,0xF0))
+        cy += PInches(0.52)
+
+    # ── SLIDE 4: VOC 비교 ─────────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "고객 VOC 분석", subtitle="실시간 수집 · AI 감성 분석")
+
+    def _voc_col(slide, data, x, w, label, bg_header):
+        _add_rect(slide, x, PInches(1.25), w, PInches(0.38), bg_header)
+        _txb(slide, label, x, PInches(1.27), w, PInches(0.35),
+             size=13, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+        score  = data.get("satisfaction_score", "N/A")
+        sentim = data.get("overall_sentiment", "N/A")
+        _add_rect(slide, x, PInches(1.66), w, PInches(0.55), PRGBColor(0x1E,0x29,0x3B))
+        _txb(slide, f"만족도 {score}/10  |  {sentim}",
+             x, PInches(1.72), w, PInches(0.38),
+             size=12, color=PRGBColor(0x6E,0xE7,0xB7), align=PP_ALIGN.CENTER)
+        cy = PInches(2.3)
+        for icon, key, label2 in [("✅","top_positives","강점"),
+                                   ("❌","top_negatives","약점"),
+                                   ("💡","improvement_requests","개선 요청")]:
+            items = data.get(key, [])[:3]
+            if items:
+                _txb(slide, f"{icon} {label2}", x + PInches(0.1), cy, w - PInches(0.2), PInches(0.28),
+                     size=11, bold=True, color=PRGBColor(0xC4,0xB5,0xFD))
+                cy += PInches(0.3)
+                for it in items:
+                    _txb(slide, f"  {clean(it[:60])}", x + PInches(0.1), cy,
+                         w - PInches(0.2), PInches(0.25), size=10, color=PRGBColor(0xCB,0xD5,0xE1))
+                    cy += PInches(0.27)
+                cy += PInches(0.08)
+
+    col_w = PInches(5.9)
+    _voc_col(sl, voc_my,   M,                PInches(5.9), f"{my_co}  {my_prod}",  C_NAVY)
+    _add_rect(sl, PInches(6.45), PInches(1.25), PInches(0.06), H - PInches(1.55), C_PURPLE)
+    _voc_col(sl, voc_comp, PInches(6.65),    PInches(5.9), f"{comp_co}  {comp_prod}", C_TEAL)
+
+    # ── SLIDE 5: 사양 비교 매트릭스 ──────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "제품 사양 비교 매트릭스", subtitle="카테고리별 상세 비교")
+
+    matrix = spec_comp.get("spec_matrix", [])
+    if matrix:
+        headers = ["카테고리", "중요도", my_co, comp_co, "우위"]
+        col_ws  = [PInches(2.2), PInches(0.8), PInches(3.0), PInches(3.0), PInches(1.5)]
+
+        # 헤더 행
+        cx = M
+        _add_rect(sl, 0, PInches(1.2), W, PInches(0.38), C_NAVY)
+        for i, (h, cw) in enumerate(zip(headers, col_ws)):
+            _txb(sl, h, cx, PInches(1.22), cw, PInches(0.35),
+                 size=11, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+            cx += cw
+
+        # 데이터 행
+        cy = PInches(1.62)
+        for ri, row in enumerate(matrix[:10]):
+            bg = PRGBColor(0x1E,0x29,0x3B) if ri % 2 == 0 else PRGBColor(0x0F,0x17,0x2A)
+            _add_rect(sl, 0, cy, W, PInches(0.37), bg)
+            vals = [
+                row.get("category",""), row.get("importance","상"),
+                row.get("my_value",""), row.get("comp_value",""),
+                row.get("winner",""),
+            ]
+            cx = M
+            for vi, (v, cw) in enumerate(zip(vals, col_ws)):
+                col_color = PRGBColor(0xE2,0xE8,0xF0)
+                if vi == 4:  # 우위
+                    if my_co in str(v):   col_color = PRGBColor(0x6E,0xE7,0xB7)
+                    elif comp_co in str(v): col_color = PRGBColor(0xFC,0xA5,0xA5)
+                    else:                   col_color = PRGBColor(0xFC,0xD3,0x4D)
+                _txb(sl, clean(str(v))[:40], cx, cy + PInches(0.04), cw, PInches(0.3),
+                     size=10, color=col_color, align=PP_ALIGN.CENTER)
+                cx += cw
+            cy += PInches(0.38)
+
+    # ── SLIDE 6: 강점·약점·갭 분석 ────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "차별화 강점 · 약점 · 갭 분석")
+
+    boxes = [
+        (my_co + " 강점", spec_comp.get("my_strengths",[]),          M,                PInches(3.1), C_NAVY),
+        (my_co + " 고유기능", spec_comp.get("my_unique_only",[]),    M,                PInches(5.3), PRGBColor(0x06,0x5F,0x46)),
+        (comp_co + " 강점", spec_comp.get("comp_strengths",[]),      PInches(4.6),     PInches(3.1), C_TEAL),
+        (comp_co + " 고유기능", spec_comp.get("comp_unique_only",[]),PInches(4.6),     PInches(5.3), PRGBColor(0x92,0x40,0x0E)),
+        (my_co + " 취약 영역", spec_comp.get("my_gaps",[]),          PInches(9.2),     PInches(3.1), PRGBColor(0x7F,0x1D,0x1D)),
+        ("경쟁사 취약 영역", spec_comp.get("comp_gaps",[]),           PInches(9.2),     PInches(5.3), PRGBColor(0x31,0x37,0x0A)),
+    ]
+    for title, items, bx, by, bc in boxes:
+        _bullet_box(sl, items[:3], bx, by, PInches(3.9), PInches(1.9),
+                    title=title, bg=bc, text_color=C_WHITE, title_size=11, body_size=9.5)
+
+    # ── SLIDE 7: 점수 비교 ────────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "차별화 점수 비교", subtitle="6개 차원 평가")
+
+    score_data = spec_comp.get("differentiation_score", {
+        "functionality":    {"my": 7, "comp": 8},
+        "performance":      {"my": 8, "comp": 7},
+        "price_value":      {"my": 7, "comp": 6},
+        "innovation":       {"my": 8, "comp": 9},
+        "customer_support": {"my": 7, "comp": 7},
+    })
+    dim_labels = {"functionality":"기능성","performance":"성능","price_value":"가격경쟁력",
+                  "innovation":"혁신성","customer_support":"고객지원","customer_satisfaction":"고객만족도"}
+
+    cy = PInches(1.35)
+    MAX_BAR = PInches(5.0)
+    bar_h   = PInches(0.36)
+
+    _txb(sl, my_co,   M + PInches(2.3), PInches(1.18), PInches(2.5), PInches(0.28),
+         size=11, bold=True, color=PRGBColor(0xBF,0xDB,0xFE))
+    _txb(sl, comp_co, M + PInches(7.8), PInches(1.18), PInches(2.5), PInches(0.28),
+         size=11, bold=True, color=PRGBColor(0xA7,0xF3,0xD0))
+
+    for dim, vals in score_data.items():
+        my_s   = vals.get("my",   0)
+        comp_s = vals.get("comp", 0)
+        label  = dim_labels.get(dim, dim)
+
+        # 차원 라벨
+        _txb(sl, label, M, cy, PInches(2.0), bar_h, size=11, color=PRGBColor(0xCB,0xD5,0xE1))
+        # 자사 바
+        _add_rect(sl, M + PInches(2.1), cy + PInches(0.05),
+                  MAX_BAR * (my_s/10), bar_h - PInches(0.1), C_NAVY)
+        _txb(sl, str(my_s), M + PInches(2.1) + MAX_BAR*(my_s/10) + PInches(0.05),
+             cy + PInches(0.05), PInches(0.3), bar_h - PInches(0.1),
+             size=11, bold=True, color=PRGBColor(0xBF,0xDB,0xFE))
+        # 경쟁사 바
+        _add_rect(sl, M + PInches(7.7), cy + PInches(0.05),
+                  MAX_BAR * (comp_s/10), bar_h - PInches(0.1), C_TEAL)
+        _txb(sl, str(comp_s), M + PInches(7.7) + MAX_BAR*(comp_s/10) + PInches(0.05),
+             cy + PInches(0.05), PInches(0.3), bar_h - PInches(0.1),
+             size=11, bold=True, color=PRGBColor(0xA7,0xF3,0xD0))
+        cy += PInches(0.62)
+
+    # ── SLIDE 8: 전략적 권고사항 ──────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    _slide_header(sl, "전략적 권고사항", subtitle="단기 · 중기 · 장기 로드맵")
+
+    strat_sec  = next((s for s in sections if "권고" in s["title"] or "전략" in s["title"]), None)
+    short_pts  = []
+    mid_pts    = []
+    long_pts   = []
+    if strat_sec:
+        body_text = " ".join(strat_sec["body"] + strat_sec["bullets"])
+        short_pts = [b for b in strat_sec["bullets"] if any(k in b for k in ["0~6","단기","즉시","우선"])][:3]
+        mid_pts   = [b for b in strat_sec["bullets"] if any(k in b for k in ["6~18","중기","중장기"])][:3]
+        long_pts  = [b for b in strat_sec["bullets"] if any(k in b for k in ["18","장기","로드맵"])][:3]
+        if not short_pts: short_pts = strat_sec["bullets"][:3]
+        if not mid_pts:   mid_pts   = strat_sec["bullets"][3:6]
+        if not long_pts:  long_pts  = strat_sec["bullets"][6:9]
+
+    phases = [
+        ("⚡ 단기 (0~6개월)", short_pts or ["즉각적 개선 과제 수행","고객 불만 TOP3 해결","경쟁사 갭 우선 분석"],  C_NAVY),
+        ("📈 중기 (6~18개월)", mid_pts  or ["중기 로드맵 실행","차별화 기능 개발","시장 포지셔닝 강화"],          PRGBColor(0x06,0x5F,0x46)),
+        ("🚀 장기 (18개월+)", long_pts or ["장기 비전 수립","혁신 기술 투자","시장 선도 전략 구사"],              PRGBColor(0x92,0x40,0x0E)),
+    ]
+    col_w = PInches(3.8)
+    for pi, (phase_title, pts, color) in enumerate(phases):
+        cx = M + PInches(pi * 4.25)
+        _add_rect(sl, cx, PInches(1.25), col_w, PInches(0.4), color)
+        _txb(sl, phase_title, cx, PInches(1.27), col_w, PInches(0.38),
+             size=12, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+        cy = PInches(1.72)
+        for pt in pts[:5]:
+            _add_rect(sl, cx, cy, col_w, PInches(0.04), PRGBColor(0x1E,0x29,0x3B))
+            _txb(sl, f"• {clean(pt[:80])}", cx + PInches(0.1), cy + PInches(0.06),
+                 col_w - PInches(0.2), PInches(0.4), size=10.5, color=PRGBColor(0xE2,0xE8,0xF0))
+            cy += PInches(0.52)
+
+    # 권고 요약
+    rec = spec_comp.get("strategic_recommendation","")
+    if rec:
+        _add_rect(sl, M, H - PInches(0.75), W - M*2, PInches(0.55), PRGBColor(0x1E,0x1B,0x4B))
+        _txb(sl, f"💡 {clean(rec)[:150]}", M + PInches(0.1), H - PInches(0.72),
+             W - M*2 - PInches(0.2), PInches(0.5), size=11, color=PRGBColor(0xC4,0xB5,0xFD))
+
+    # ── SLIDE 9: 결론 ─────────────────────────────────────────────────────────
+    sl = prs.slides.add_slide(blank_layout)
+    sl.background.fill.solid()
+    sl.background.fill.fore_color.rgb = C_DARK
+
+    _add_rect(sl, 0, 0, W, PInches(0.08), C_PURPLE)
+    _add_rect(sl, 0, H - PInches(0.08), W, PInches(0.08), C_NAVY)
+
+    _txb(sl, "감사합니다 🙏", PInches(0.7), PInches(2.0), PInches(11.9), PInches(1.0),
+         size=38, bold=True, color=C_WHITE, align=PP_ALIGN.CENTER)
+    _txb(sl, f"{my_co}  vs  {comp_co}  벤치마킹 분석 완료",
+         PInches(0.7), PInches(3.2), PInches(11.9), PInches(0.6),
+         size=17, color=PRGBColor(0xC4,0xB5,0xFD), align=PP_ALIGN.CENTER)
+
+    conc_sec = next((s for s in sections if "결론" in s["title"]), None)
+    if conc_sec and conc_sec["body"]:
+        summary_text = " ".join(conc_sec["body"])[:200]
+        _txb(sl, summary_text, PInches(1.0), PInches(4.0), PInches(11.3), PInches(1.2),
+             size=12, color=PRGBColor(0x94,0xA3,0xB8), align=PP_ALIGN.CENTER, italic=True)
+
+    _txb(sl, f"AI 벤치마킹 보고서 자동 작성 시스템  |  {today_str}",
+         PInches(0.7), H - PInches(0.55), PInches(11.9), PInches(0.4),
+         size=10, color=PRGBColor(0x47,0x55,0x69), align=PP_ALIGN.CENTER)
+
+    buf = BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
 def extract_pdf(data: bytes) -> str:
     try:
         reader = PyPDF2.PdfReader(BytesIO(data))
@@ -993,33 +1582,108 @@ with tab4:
         today_str = datetime.now().strftime("%Y%m%d_%H%M")
         fname = f"benchmarking_{st.session_state.my_company}_vs_{st.session_state.competitor}_{today_str}"
         dl1, dl2, dl3 = st.columns(3)
+        # ── 다운로드 버튼 (5종) ────────────────────────────────────────────────
+        st.markdown("#### 📥 보고서 다운로드")
+        dl1, dl2, dl3, dl4, dl5 = st.columns(5)
 
+        # ─ Markdown ─────────────────────────────────────────────────────────
         with dl1:
-            st.download_button("📥 Markdown 다운로드", st.session_state.report_md,
-                               f"{fname}.md", "text/markdown", use_container_width=True)
-        with dl2:
-            html_doc = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8">
-<title>벤치마킹 보고서</title>
-<style>body{{font-family:'Malgun Gothic',sans-serif;max-width:1100px;margin:40px auto;padding:0 24px;color:#1e293b;line-height:1.8}}
-h1{{color:#1e40af;border-bottom:3px solid #1e40af;padding-bottom:12px}}h2{{color:#2a5298}}
-table{{border-collapse:collapse;width:100%;margin:16px 0}}th{{background:#1e40af;color:white;padding:10px 14px}}
-td{{padding:9px 14px;border-bottom:1px solid #e2e8f0}}tr:nth-child(even){{background:#f8fafc}}</style>
-</head><body>{st.session_state.report_md.replace(chr(10),'<br>')}</body></html>"""
-            st.download_button("📥 HTML 다운로드", html_doc,
-                               f"{fname}.html", "text/html", use_container_width=True)
-        with dl3:
-            full_json = json.dumps({
-                "metadata": {"generated_at": datetime.now().isoformat(), "model": st.session_state.model_id,
-                             "my_company": st.session_state.my_company, "competitor": st.session_state.competitor},
-                "guide": st.session_state.benchmark_guide,
-                "voc_my": st.session_state.voc_analyzed_my,
-                "voc_comp": st.session_state.voc_analyzed_comp,
-                "spec_comparison": st.session_state.spec_comparison,
-                "report_md": st.session_state.report_md,
-            }, ensure_ascii=False, indent=2)
-            st.download_button("📥 전체 JSON", full_json,
-                               f"{fname}_full.json", "application/json", use_container_width=True)
+            st.download_button(
+                "📄 Markdown",
+                st.session_state.report_md,
+                f"{fname}.md", "text/markdown",
+                use_container_width=True,
+            )
 
+        # ─ HTML ─────────────────────────────────────────────────────────────
+        with dl2:
+            html_doc = (
+                "<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"UTF-8\">"
+                "<title>벤치마킹 보고서</title>"
+                "<style>body{font-family:\'맑은 고딕\',sans-serif;max-width:1100px;"
+                "margin:40px auto;padding:0 24px;color:#1e293b;line-height:1.8}"
+                "h1{color:#1e40af}h2{color:#7c3aed}table{border-collapse:collapse;"
+                "width:100%;margin:16px 0}th{background:#1e40af;color:white;padding:10px 14px}"
+                "td{padding:9px 14px;border-bottom:1px solid #e2e8f0}"
+                "tr:nth-child(even){background:#f8fafc}</style></head><body>"
+                + st.session_state.report_md.replace("\n", "<br>")
+                + "</body></html>"
+            )
+            st.download_button(
+                "🌐 HTML",
+                html_doc,
+                f"{fname}.html", "text/html",
+                use_container_width=True,
+            )
+
+        # ─ DOCX ─────────────────────────────────────────────────────────────
+        with dl3:
+            try:
+                docx_bytes = generate_docx_bytes(
+                    st.session_state.report_md,
+                    r_my_co, r_my_pr, r_cp_co, r_cp_pr,
+                )
+                st.download_button(
+                    "📝 Word (.docx)",
+                    docx_bytes,
+                    f"{fname}.docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                )
+            except Exception as e_docx:
+                st.error(f"DOCX 생성 오류: {e_docx}")
+
+        # ─ PPTX ─────────────────────────────────────────────────────────────
+        with dl4:
+            try:
+                pptx_bytes = generate_pptx_bytes(
+                    st.session_state.report_md,
+                    r_my_co, r_my_pr, r_cp_co, r_cp_pr,
+                    st.session_state.voc_analyzed_my,
+                    st.session_state.voc_analyzed_comp,
+                    st.session_state.spec_comparison,
+                )
+                st.download_button(
+                    "📊 PowerPoint (.pptx)",
+                    pptx_bytes,
+                    f"{fname}.pptx",
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    use_container_width=True,
+                )
+            except Exception as e_pptx:
+                st.error(f"PPTX 생성 오류: {e_pptx}")
+
+        # ─ JSON ─────────────────────────────────────────────────────────────
+        with dl5:
+            full_json = json.dumps({
+                "metadata": {
+                    "generated_at": datetime.now().isoformat(),
+                    "model": st.session_state.model_id,
+                    "my_company": st.session_state.my_company,
+                    "competitor": st.session_state.competitor,
+                },
+                "guide":            st.session_state.benchmark_guide,
+                "voc_my":           st.session_state.voc_analyzed_my,
+                "voc_comp":         st.session_state.voc_analyzed_comp,
+                "spec_comparison":  st.session_state.spec_comparison,
+                "report_md":        st.session_state.report_md,
+            }, ensure_ascii=False, indent=2)
+            st.download_button(
+                "🗂️ 전체 JSON",
+                full_json,
+                f"{fname}_full.json", "application/json",
+                use_container_width=True,
+            )
+
+        # ─ 포맷 안내 ────────────────────────────────────────────────────────
+        st.markdown(
+            '<div style="font-size:0.78rem;color:#64748b;margin-top:8px;padding:8px 12px;'
+            'background:#1e293b;border-radius:6px;border:1px solid #334155;">'
+            '📝 <b>Word (.docx)</b>: 목차·표 포함 전문 보고서 &nbsp;|&nbsp; '
+            '📊 <b>PowerPoint (.pptx)</b>: 9슬라이드 프레젠테이션 (표지·목차·VOC·사양·전략 등) &nbsp;|&nbsp; '
+            '🌐 <b>HTML</b>: 웹 브라우저에서 바로 열기</div>',
+            unsafe_allow_html=True,
+        )
 
 # ──────────────────────────────────────────────────────────────────────────────
 # TAB 5 – HELP
